@@ -116,6 +116,45 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 </details>
 
+### Scheduled rules
+
+`cswap config` sets one policy for all day. A `rules.json` in the backup root scopes that policy to a time window instead — which accounts may be switched to, which one you'd rather be on, and what threshold applies while the window is open:
+
+```jsonc
+{
+  "rules": [
+    // Weekday office hours: switch early, and only between these two accounts.
+    { "name": "office-hours",
+      "when": { "hours": "09:00-21:00", "days": "mon-fri" },
+      "threshold": 80,
+      "primary": 3,          // the main force: go back to it once it resets
+      "pool": [3, 1] },      // never rotate onto anything else
+
+    { "name": "off-hours",
+      "when": { "hours": "21:00-09:00" },
+      "switch": false }      // freeze: keep polling, never switch
+  ]
+}
+```
+
+`cswap rules` shows every rule, which one governs right now, and the account each reference resolves to. It exits non-zero on a bad file, so it doubles as a validator.
+
+<details>
+<summary>Rule reference & behaviour</summary>
+
+- **The first matching rule wins**, top to bottom, like firewall rules. When no rule matches, auto-switch behaves exactly as it does with no rules file — your plain `cswap config` settings.
+- A rule **overlays** those settings; anything you omit is inherited. `"threshold": 80` inside a rule is exactly `autoswitch.threshold 80`, scoped to the window. Overridable: `threshold`, `strategy`, `cooldownSeconds`, `hysteresisPct`.
+- `when.hours` is your **local wall clock** and may wrap past midnight (`"21:00-09:00"`). `when.days` accepts `"mon-fri"`, `"sat,sun"`, `"mon,wed,fri"`; omit it for every day. Omit `when` entirely for an always-on rule. A window that wraps midnight belongs to the day the clock reads, so `21:00-09:00` on `mon-fri` includes Friday 23:00 but not Saturday 02:00.
+- `pool` lists the accounts auto-switch may move **to**. It doesn't move you off an account you picked by hand — switch to anything you like and the rule only governs where the engine goes next. `cswap disable` still works as the global version of this.
+- `primary` is the account you'd rather be on. It wins whenever it qualifies for an ordinary switch, and — the part plain settings can't express — once it has recovered, auto-switch **moves back to it** even though the account you're on is still comfortable. So a spent primary hands off to a fallback and takes the work back as soon as its window resets.
+- `switch: false` freezes switching for that window while still polling usage, so `cswap list` and the dashboards stay current and the window opens on measured numbers.
+- **Accounts are named by slot number.** One email address can back two different accounts (a team plan and a personal plan), so an email is not a reliable key — an ambiguous one is an error. An unambiguous email or an alias does resolve, but numbers are the documented spelling, and `cswap rules` prints each one with its email so a stale reference is easy to spot after a `cswap move`.
+- `//` comments are allowed, so a rule can carry its own reasoning.
+- **A malformed `rules.json` stops auto-switch from switching** rather than falling back to defaults — the rule that failed to parse might be the one restricting which accounts are allowed. `cswap auto` reports the parse error; fix the file and it resumes on the next poll.
+- The primary's recovery is noticed on its next usage poll. An at-limit account is polled on a bounded cadence to stay inside Anthropic's rate limits, so "switch back as soon as it resets" means within about ten minutes of the reset, not the same second.
+
+</details>
+
 ### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
@@ -179,6 +218,7 @@ This will update the stored credentials without creating a duplicate.
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap config                    # Show or edit settings (see Configuration below)
+cswap rules                     # Show scheduled auto-switch rules (see above)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap status                    # Show current account

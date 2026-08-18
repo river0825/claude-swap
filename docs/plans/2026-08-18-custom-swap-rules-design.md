@@ -26,11 +26,12 @@ designated account or moves *back* to one.
 
 ## 1. Config model — `<backup_root>/rules.json`
 
-Hand-edited. A list, so it cannot live in the `cswap config` scalar registry
+Hand-edited, with `//` line comments allowed so a rule can carry its own
+reasoning. A list, so it cannot live in the `cswap config` scalar registry
 (`SETTING_SPECS`), and a separate file keeps `settings.json`'s round-trip
 guarantees intact.
 
-```json
+```jsonc
 {
   "schemaVersion": 1,
   "rules": [
@@ -78,6 +79,10 @@ guarantees intact.
 - `switch: false` — freeze window: keep polling, never switch.
 - Per-rule overridable: `threshold`, `strategy`, `cooldownSeconds`,
   `hysteresisPct`.
+- `//` line comments are blanked out (replaced with spaces, so `json`'s error
+  line/column still points at the real offending character) by a small
+  string-aware scanner rather than a regex, which would eat the `//` in any
+  `"https://..."`. Block comments are not supported.
 - **Not** overridable: `model`. `autoswitch.model` is fixed at engine
   construction and its derived state (`self._models`, the poll-policy key,
   `_model_check_done`) would all have to become per-tick for no real gain.
@@ -177,32 +182,38 @@ rule boundary so the engine wakes when the window opens, ±one tick.
 `cswap rules` — pre-dispatched like `config`/`auto`:
 
 ```
-cswap rules              # parsed rules, which matches now, effective settings
-cswap rules validate     # parse + resolve every account reference, exit 1 on error
+cswap rules              # every rule, which one governs now, effective settings
 cswap rules path         # where rules.json lives
 cswap rules --json
 ```
 
-No `set`/`add` verbs — the file is the interface. Add them if editing by hand
-proves annoying.
+No separate `validate` verb: `cswap rules` already parses the file and exits 1
+with the parse error, so it *is* the validator a pre-flight check would want.
+No `set`/`add` verbs either — the file is the interface.
+
+Each account reference prints as `3 (river@example.com)`, so a rule left
+pointing at the wrong slot after a `cswap move` is visible at a glance. A
+`cswap move` warning was considered and dropped as overdesign for what the
+listing already shows.
 
 ## 4. Files
 
-| File | Change | Est. |
+| File | Change | Lines |
 |---|---|---|
-| `src/claude_swap/rules.py` | **new** — `SwapRule`, `load_rules`, `active_rule`, `overlay`, `next_boundary`, `allows` | ~220 |
-| `src/claude_swap/autoswitch.py` | `_effective`, pool clause, `return-home` leg, primary promotion, cooldown tuple, `_next_delay` clamp, event fields | ~80 |
-| `src/claude_swap/cli.py` | `_rules_command` + dispatch, `move` warning | ~100 |
-| `README.md` | rules section under "Automatic switching" | ~40 |
-| `tests/test_rules.py` | **new** — parsing, matching, overlay, boundaries | ~250 |
-| `tests/test_autoswitch.py` | return-home, pool, freeze, hysteresis, fail-closed | ~150 |
+| `src/claude_swap/rules.py` | **new** — `SwapRule`, `load_rules`, `active_rule`, `seconds_to_next_boundary`, `strip_json_comments` | 389 |
+| `src/claude_swap/autoswitch.py` | `_effective`, `_home_return_due`, pool clause, `return-home` trigger, primary promotion, cooldown plumbing, `_respect_rule_boundary`, poll preference, `PollEvent.rule` | +292/-35 |
+| `src/claude_swap/cli.py` | `_rules_command` + dispatch + help line | +148 |
+| `README.md` | "Scheduled rules" section | +40 |
+| `tests/test_rules.py` | **new** — comments, parsing, matching, overlay, boundaries (55 tests) | 346 |
+| `tests/test_autoswitch.py` | windows, pool, freeze, fail-closed, return-home, boundary sleep (29 tests) | +375 |
+| `tests/test_rules_cli.py` | **new** — listing, `--json`, exit codes (11 tests) | 180 |
 
-## 5. Phases
+## 5. Phases — all four shipped
 
-Each phase ends green; `rules.py` is pure and lands first so the engine work has
-something tested to sit on.
+Each phase ended green; `rules.py` is pure and landed first so the engine work
+had something tested to sit on.
 
-**Phase 1 — `rules.py`, pure, no engine wiring.**
+**✅ Phase 1 — `rules.py`, pure, no engine wiring.**
 Parse and validate: unknown keys rejected, `hours` shape, midnight wrap, day
 sets, duplicate names, unresolvable account references, out-of-range threshold
 (reuse `SETTING_SPECS` bounds so rules and `config set` cannot drift).
@@ -214,7 +225,7 @@ raise; boundary times (08:59/09:00/20:59/21:00/21:00 wrap at 03:00), day
 filtering across a week, empty/missing file → no rules, malformed → raises,
 overlay leaves unspecified fields alone.
 
-**Phase 2 — engine: settings overlay + pool + freeze.**
+**✅ Phase 2 — engine: settings overlay + pool + freeze.**
 Per-tick effective settings, `set_poll_policy_inputs` on threshold change, pool
 filter at the census, `rule-freeze` NoSwitch, `_next_delay` boundary clamp,
 fail-closed on parse error.
@@ -223,7 +234,7 @@ never a target while staying manually switchable; freeze window emits
 `rule-freeze` and never calls `switch_to`; clock crossing 09:00 shortens the
 sleep; malformed file blocks switching.
 
-**Phase 3 — `return-home` + primary promotion.**
+**✅ Phase 3 — `return-home` + primary promotion.**
 The new trigger, its hysteresis gate, exemption from `_no_return_account`,
 cooldown participation, `[primary]` ordering, promotion elsewhere.
 *Tests:* primary at 0% after reset and active at 30% → switches back; primary at
@@ -232,15 +243,29 @@ active → holds then fires; the reverse move is not barred by
 `_no_return_account`; primary wins ranking among healthier peers on a normal
 proactive switch.
 
-**Phase 4 — `cswap rules` CLI + README.**
+**✅ Phase 4 — `cswap rules` CLI + README.**
 *Tests:* `cswap rules` output shape (`3 (river@example.com)`), `--json`,
 `validate` exit codes, a `rules.json` referencing a removed account, and
 `cswap move` warning when it renumbers a slot a rule names.
+
+### Two bugs the tests caught, worth recording
+
+- The original `trigger = "consume-first"` line was a **fall-through**, not an
+  `else`, so it silently overwrote `return-home` on every tick. Every
+  return-home test failed with `trigger == "consume-first"` until it became an
+  explicit `else`.
+- `printer.warning()` *prints* and returns `None` — it is not a colorizer like
+  `accent`/`muted`/`dimmed`. Interpolating it into an f-string emitted the text
+  on its own line and then printed `switching None`.
 
 ## 6. Out of scope (say the word and they go in)
 
 - Per-rule `model` — see §1.
 - Explicit `tz` per rule (zoneinfo); local wall clock only, which handles DST.
-- Rule editing verbs (`cswap rules add`).
+- Rule editing verbs (`cswap rules add`), and a `cswap move` warning for rules
+  naming a renumbered slot.
 - TUI/menu-bar surfacing of the active rule beyond what the event stream carries.
 - Date ranges / holiday calendars.
+- Block (`/* */`) comments in `rules.json`.
+- Polling an at-limit primary faster than the shared 429 budget allows, so a
+  return lands within ~10 minutes of the reset rather than seconds.

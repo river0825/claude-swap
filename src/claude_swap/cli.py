@@ -878,6 +878,150 @@ Examples:
         sys.exit(130)
 
 
+def _rules_command(argv: list[str]) -> None:
+    """Handle `cswap rules [show|path]`.
+
+    Read-only: ``rules.json`` is hand-edited (it is a list of rules, which the
+    scalar ``cswap config`` registry cannot express), so this command exists to
+    show what the file *means* — which rule governs right now, what it resolves
+    each account reference to, and what the effective settings are — and to
+    surface a parse error at a moment of the user's choosing rather than at
+    ``cswap auto`` time.
+
+    Exits 1 on a malformed file, so `cswap rules` doubles as the validator a
+    pre-flight check or CI step would want.
+    """
+    from datetime import datetime
+
+    from claude_swap.rules import (
+        active_rule,
+        describe_days,
+        describe_hours,
+        load_rules,
+        rules_path,
+    )
+    from claude_swap.settings import format_setting_value, load_settings
+
+    parser = argparse.ArgumentParser(
+        prog="cswap rules",
+        description=(
+            "Show the scheduled auto-switch rules (rules.json in the backup "
+            "root) and which one governs right now. Exits 1 if the file is "
+            "malformed, so this also validates it."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap rules                  # every rule, and the one active now
+  cswap rules --json
+  cswap rules path             # where rules.json lives
+
+rules.json (// comments allowed; the first matching rule wins):
+
+  {
+    "rules": [
+      { "name": "office-hours",
+        "when": { "hours": "09:00-21:00", "days": "mon-fri" },
+        "threshold": 80,
+        "primary": 3,          // the main force: switch back once it resets
+        "pool": [3, 1] },      // never rotate onto anything else
+
+      { "name": "off-hours",
+        "when": { "hours": "21:00-09:00" },
+        "switch": false }      // freeze: keep polling, never switch
+    ]
+  }
+        """,
+    )
+    parser.add_argument("action", nargs="?", choices=("show", "path"), default="show")
+    parser.add_argument(
+        "--json", action="store_true", help="Emit machine-readable JSON to stdout"
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        path = rules_path(switcher.backup_dir)
+        if args.action == "path":
+            print(path)
+            return
+
+        def _label(num: str) -> str:
+            email = switcher.account_email(num)
+            return f"{num} ({email})" if email else str(num)
+
+        rules = load_rules(
+            switcher.backup_dir, lambda ref: switcher.resolve_account(ref)[0]
+        )
+        now = datetime.now()
+        active = active_rule(rules, now)
+        base = load_settings(switcher.backup_dir)
+
+        if args.json:
+            print(json.dumps({
+                "schemaVersion": 1,
+                "path": str(path),
+                "activeRule": active.name if active else None,
+                "rules": [
+                    {
+                        "name": rule.name,
+                        "hours": describe_hours(rule),
+                        "days": describe_days(rule),
+                        "switch": rule.switch,
+                        "primary": rule.primary,
+                        "pool": sorted(rule.pool) if rule.pool else None,
+                        "settings": {
+                            field: value for field, value in rule.overlay
+                        },
+                        "active": rule is active,
+                    }
+                    for rule in rules
+                ],
+            }, indent=2))
+            return
+
+        if not rules:
+            print(muted(f"No rules configured ({path} does not exist)."))
+            print(
+                muted("Auto-switch uses the plain settings from 'cswap config'.")
+            )
+            return
+
+        for rule in rules:
+            marker = accent(" ← active now") if rule is active else ""
+            print(f"{bolded(rule.name)}{marker}")
+            print(f"  when      {describe_hours(rule)}, {describe_days(rule)}")
+            if not rule.switch:
+                print(f"  switching {accent('frozen in this window')}")
+            if rule.primary:
+                print(f"  primary   {_label(rule.primary)}")
+            if rule.pool:
+                print(
+                    "  pool      "
+                    + ", ".join(_label(num) for num in sorted(rule.pool))
+                )
+            for field, value in rule.overlay:
+                print(f"  {field:<10}{format_setting_value(value)}")
+            print()
+
+        if active is None:
+            print(muted("No rule matches right now; plain settings apply."))
+        else:
+            effective = active.apply(base)
+            print(
+                f"Now ({now:%a %H:%M}): rule {bolded(active.name)}, "
+                f"switching at {format_setting_value(effective.threshold)}%"
+                + ("" if active.switch else f" {dimmed('(frozen)')}")
+            )
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+
+
 def _use_native_tls() -> None:
     """Route TLS trust decisions through the OS-native verifier.
 
@@ -928,6 +1072,9 @@ def main() -> None:
         return  # only reachable in tests where sys.exit is mocked
     if len(sys.argv) > 1 and sys.argv[1] == "config":
         _config_command(sys.argv[2:])
+        return
+    if argv and argv[0] == "rules":
+        _rules_command(argv[1:])
         return
     if argv and argv[0] == "map":
         _map_command(argv[1:])
@@ -987,6 +1134,7 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
+  %(prog)s rules                      show scheduled auto-switch rules (rules.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
