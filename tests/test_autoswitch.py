@@ -183,6 +183,21 @@ class EngineHarness:
             return {}
         return json.loads(path.read_text())
 
+    def write_rules(self, payload: str) -> None:
+        """Drop a rules.json (raw text, so comments and bad JSON are testable)."""
+        (self.switcher.backup_dir / "rules.json").write_text(payload, encoding="utf-8")
+
+    def set_local_time(self, text: str) -> None:
+        """Move the fake clock to a local wall-clock time ('YYYY-MM-DD HH:MM').
+
+        Rule windows are evaluated in local time, so tests must pin the clock
+        through the local zone rather than to a bare epoch -- otherwise the same
+        assertion lands in a different window on a machine in another timezone.
+        """
+        from datetime import datetime as _dt
+
+        self.clock.now = _dt.strptime(text, "%Y-%m-%d %H:%M").timestamp()
+
 
 @pytest.fixture
 def harness(temp_home: Path) -> EngineHarness:
@@ -5925,12 +5940,15 @@ class TestHorizonAxisDoesNotFlap:
         reset_at = self._iso_at(ranking_now + 100.0)   # future at ranking_now
         stale_reread = ranking_now + 200.0             # past reset_at
 
-        # Enough values for the OLD code's clock() call order (pre-tick
-        # check, ranking now, left_snapshot re-read, freshen expiry check,
-        # _perform's lastSwitchAt) with a couple of spares so neither code
-        # path can exhaust the sequence.
+        # Enough values for the OLD code's clock() call order (rules
+        # resolution, pre-tick check, ranking now, left_snapshot re-read,
+        # freshen expiry check, _perform's lastSwitchAt) with a couple of
+        # spares so neither code path can exhaust the sequence. The leading
+        # value is the rules.json resolution at the top of the tick, which must
+        # see `ranking_now` too -- a rule window is evaluated in the same
+        # instant the ranking decides in.
         clock_values = iter([
-            ranking_now, ranking_now, stale_reread,
+            ranking_now, ranking_now, ranking_now, stale_reread,
             stale_reread, stale_reread, stale_reread,
         ])
         with patch.object(h.engine, "clock", side_effect=lambda: next(clock_values)):
@@ -6894,3 +6912,350 @@ class TestFreshenRoutesThroughGate:
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
 
+
+
+# ---------------------------------------------------------------------------
+# Scheduled rules (rules.json): windowed settings, pools, freeze, return-home
+# ---------------------------------------------------------------------------
+
+MONDAY_MORNING = "2026-08-17 10:00"   # inside a 09:00-21:00 window
+MONDAY_NIGHT = "2026-08-17 23:00"     # outside it
+
+OFFICE_RULES = """
+{
+  "rules": [
+    // 80% and only accounts 1 and 3 during office hours.
+    { "name": "office-hours",
+      "when": { "hours": "09:00-21:00", "days": "mon-fri" },
+      "threshold": 80,
+      "pool": [1, 3] },
+
+    { "name": "off-hours",
+      "when": { "hours": "21:00-09:00" },
+      "threshold": 95 }
+  ]
+}
+"""
+
+
+def _rules_harness(temp_home: Path, active: int = 1, **settings_kwargs):
+    h = EngineHarness(temp_home, **settings_kwargs)
+    h.seed(1, "a@example.com")
+    h.seed(2, "b@example.com")
+    h.seed(3, "c@example.com")
+    h.make_live(f"{'abc'[active - 1]}@example.com", active)
+    # `seed` pins activeAccountNumber to the FIRST account seeded, so a harness
+    # whose live login is a different slot has to correct the record too --
+    # otherwise `active_number()` reports 1 while `current_account_number()`
+    # (which reads the live login) correctly reports the other slot.
+    data = h.switcher._get_sequence_data()
+    data["activeAccountNumber"] = active
+    h.switcher._write_json(h.switcher.sequence_file, data)
+    return h
+
+
+class TestRuleWindows:
+    """A rule overlays settings.json for the window it governs."""
+
+    def test_rule_threshold_applies_inside_the_window(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time(MONDAY_MORNING)
+        # 85% used: over the rule's 80, under the file's default 90.
+        outcome = h.tick_with_usage({"1": _usage(85), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.threshold == 80.0
+        assert poll.rule == "office-hours"
+
+    def test_other_rule_applies_outside_the_window(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time(MONDAY_NIGHT)
+        outcome = h.tick_with_usage({"1": _usage(85), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.threshold == 95.0
+        assert poll.rule == "off-hours"
+        reason = next(e for e in h.events if isinstance(e, NoSwitchEvent)).reason
+        assert reason == "below-threshold"
+
+    def test_no_matching_rule_falls_back_to_settings(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(
+            json.dumps({"rules": [{
+                "name": "weekend-only",
+                "when": {"days": "sat,sun"},
+                "threshold": 50,
+            }]})
+        )
+        h.set_local_time(MONDAY_MORNING)
+        outcome = h.tick_with_usage({"1": _usage(85), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.NO_ACTION   # 85 < the default 90
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.threshold == 90.0
+        assert poll.rule is None
+
+    def test_missing_rules_file_changes_nothing(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_rule_threshold_repins_the_poll_planner(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time(MONDAY_MORNING)
+        h.tick_with_usage({"1": _usage(50), "2": _usage(5), "3": _usage(5)})
+        # The planner escalates around the band the engine decides with; keyed
+        # on the settings file's 90 it would watch the wrong band all window.
+        assert h.switcher._poll_inputs_override[0] == 80.0
+
+
+class TestRulePool:
+    def test_pool_excludes_a_non_member_target(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time(MONDAY_MORNING)
+        # Account 2 has the most headroom but is not in the pool.
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(40)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_pool_with_no_member_available_blocks(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(
+            json.dumps({"rules": [{"name": "solo", "pool": [1]}]})
+        )
+        # Pool holds only the active account, so there is nowhere to go.
+        outcome = h.tick_with_usage({"1": _usage(99), "2": _usage(0), "3": _usage(0)})
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert any(
+            e.reason == "no-candidates"
+            for e in h.events
+            if isinstance(e, NoSwitchEvent)
+        )
+
+    def test_pool_does_not_move_you_off_a_hand_picked_account(self, temp_home: Path):
+        # Active is account 2, which the rule's pool excludes. The rule governs
+        # targets, not the active slot, so a healthy account 2 is left alone.
+        h = _rules_harness(temp_home, active=2)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time(MONDAY_MORNING)
+        outcome = h.tick_with_usage({"1": _usage(5), "2": _usage(50), "3": _usage(5)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+
+
+class TestRuleFreeze:
+    FREEZE = json.dumps({"rules": [{
+        "name": "quiet-hours",
+        "when": {"hours": "21:00-09:00"},
+        "switch": False,
+    }]})
+
+    def test_freeze_window_never_switches(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(self.FREEZE)
+        h.set_local_time(MONDAY_NIGHT)
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(0), "3": _usage(0)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        assert event.reason == "rule-freeze"
+        assert "quiet-hours" in event.detail
+
+    def test_freeze_still_polls(self, temp_home: Path):
+        # Usage must keep flowing to `cswap list` and the dashboards, and the
+        # burn through the window must be measured rather than guessed at when
+        # it opens.
+        h = _rules_harness(temp_home)
+        h.write_rules(self.FREEZE)
+        h.set_local_time(MONDAY_NIGHT)
+        h.tick_with_usage({"1": _usage(100), "2": _usage(0), "3": _usage(0)})
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.headroom["1"] == 0.0
+
+    def test_freeze_lifts_when_the_window_closes(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(self.FREEZE)
+        h.set_local_time(MONDAY_MORNING)
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(0), "3": _usage(0)})
+        assert outcome is TickOutcome.SWITCHED
+
+
+class TestMalformedRulesFailClosed:
+    """A rule the engine cannot read may be the one restricting targets."""
+
+    def test_bad_json_blocks_switching(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules("{ this is not json")
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(0), "3": _usage(0)})
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        error = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert error.transient is False   # nothing but an edit clears this
+        assert "not valid JSON" in error.message
+
+    def test_unknown_account_reference_blocks_switching(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(json.dumps({"rules": [{"name": "r", "primary": 9}]}))
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(0), "3": _usage(0)})
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+
+    def test_comments_are_not_a_parse_error(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)   # carries a // comment
+        h.set_local_time(MONDAY_MORNING)
+        outcome = h.tick_with_usage({"1": _usage(85), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+
+
+class TestReturnHome:
+    """A rule's `primary` is the account the engine goes back to."""
+
+    RULES = json.dumps({"rules": [{
+        "name": "main-force",
+        "threshold": 80,
+        "primary": 3,
+    }]})
+
+    def _away_from_home(self, temp_home: Path, **kw):
+        """Sitting on account 1 with account 3 as the rule's primary."""
+        h = _rules_harness(temp_home, active=1, **kw)
+        h.write_rules(self.RULES)
+        return h
+
+    def test_returns_once_the_primary_resets(self, temp_home: Path):
+        h = self._away_from_home(temp_home)
+        # Active is comfortable (30%), so nothing in the threshold policy would
+        # move -- the primary being back is the whole reason.
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(0)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "return-home"
+
+    def test_holds_while_the_primary_is_still_near_its_limit(self, temp_home: Path):
+        # 79% used, threshold 80, hysteresis 10 -> must be under 70 to be worth
+        # returning to. Returning here is the flap the margin exists to stop.
+        h = self._away_from_home(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(79)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_returns_once_the_primary_clears_the_margin(self, temp_home: Path):
+        h = self._away_from_home(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(69)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_holds_when_the_primary_usage_is_unreadable(self, temp_home: Path):
+        h = self._away_from_home(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": None})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_no_return_to_a_disabled_primary(self, temp_home: Path):
+        # `cswap disable` is a deliberate hold and outranks a rule.
+        h = self._away_from_home(temp_home)
+        h.switcher.set_account_disabled("3", True)
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(0)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_no_return_when_already_home(self, temp_home: Path):
+        h = _rules_harness(temp_home, active=3)
+        h.write_rules(self.RULES)
+        outcome = h.tick_with_usage({"1": _usage(0), "2": _usage(0), "3": _usage(30)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
+    def test_return_respects_the_cooldown(self, temp_home: Path):
+        h = self._away_from_home(temp_home, cooldown_seconds=300.0)
+        h.engine._mutate_state(lambda st: st.__setitem__("lastSwitchAt", h.clock.now))
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(0)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert next(
+            e.reason for e in h.events if isinstance(e, NoSwitchEvent)
+        ) == "cooldown"
+        h.clock.advance(301)
+        h.events.clear()
+        outcome = h.tick_with_usage({"1": _usage(30), "2": _usage(50), "3": _usage(0)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_return_is_not_barred_by_the_no_return_gate(self, temp_home: Path):
+        """The bar refuses to undo the engine's own last move; return-home is
+        exempt, and this is the round trip that proves it end to end."""
+        h = _rules_harness(temp_home, active=3, cooldown_seconds=0.0)
+        h.write_rules(self.RULES)
+        # Leave the primary because it is spent.
+        assert h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(60), "3": _usage(95)}
+        ) is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert h.state()["lastSwitchFrom"] == 3   # the bar's target
+        h.events.clear()
+        # Its window rolls over; go straight back.
+        assert h.tick_with_usage(
+            {"1": _usage(30), "2": _usage(60), "3": _usage(0)}
+        ) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_primary_wins_an_ordinary_proactive_switch(self, temp_home: Path):
+        # Account 2 has more headroom, but 3 is the main force and qualified.
+        h = _rules_harness(temp_home, active=1)
+        h.write_rules(self.RULES)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(20)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert next(
+            e.trigger for e in h.events if isinstance(e, SwitchEvent)
+        ) == "proactive"
+
+    def test_exhausted_primary_does_not_win_a_proactive_switch(self, temp_home: Path):
+        # Promotion only reorders accounts that already qualified; a spent
+        # primary is not resurrected by being named.
+        h = _rules_harness(temp_home, active=1)
+        h.write_rules(self.RULES)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(100)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_primary_outside_the_pool_is_rejected_at_parse_time(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(json.dumps({"rules": [{
+            "name": "r", "primary": 3, "pool": [1, 2],
+        }]}))
+        assert h.tick_with_usage(
+            {"1": _usage(100), "2": _usage(0), "3": _usage(0)}
+        ) is TickOutcome.BLOCKED
+
+
+class TestRuleBoundarySleep:
+    def test_sleep_is_clamped_to_the_next_window_edge(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time("2026-08-17 08:58")
+        h.tick_with_usage({"1": _usage(100), "2": _usage(100), "3": _usage(100)})
+        # All exhausted would otherwise wait NO_RESET_FALLBACK_S (300s) and wake
+        # at 09:03, three minutes into the window.
+        assert h.engine._outcome_delay(TickOutcome.BLOCKED) == NO_RESET_FALLBACK_S
+        assert h.engine._next_delay(TickOutcome.BLOCKED) == 120.0   # 08:58 -> 09:00
+
+    def test_no_clamp_without_rules(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.tick_with_usage({"1": _usage(100), "2": _usage(100), "3": _usage(100)})
+        assert h.engine._next_delay(TickOutcome.BLOCKED) == NO_RESET_FALLBACK_S
+
+    def test_clamp_never_lengthens_a_short_sleep(self, temp_home: Path):
+        h = _rules_harness(temp_home)
+        h.write_rules(OFFICE_RULES)
+        h.set_local_time("2026-08-17 08:58")
+        h.tick_with_usage({"1": _usage(10), "2": _usage(10), "3": _usage(10)})
+        # Jittered normal cadence is already inside the boundary; the clamp must
+        # not round it up to the interval and flatten the jitter.
+        assert h.engine._respect_rule_boundary(13.5) == 13.5

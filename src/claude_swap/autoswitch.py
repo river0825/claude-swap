@@ -22,6 +22,14 @@ whose refresh token is dead gets quarantined instead of activated. When the
 active account's own usage becomes unreadable for ``unhealthy_ticks``
 consecutive ticks, the engine fails over to any healthy candidate.
 
+A ``rules.json`` (see :mod:`claude_swap.rules`) can scope all of that to a time
+window: which accounts may be switched to, which one is *primary*, and which
+``autoswitch.*`` values apply while the window is open. Rules are resolved once
+per tick and overlaid onto the frozen settings, so every gate below reads the
+window's own values. A named primary adds one trigger the threshold policy has
+no equivalent for — ``return-home``, which moves *back* to that account once it
+recovers, even while the active account is comfortably below the threshold.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -42,8 +50,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
 
-from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap import oauth, poll_policy, rules as rules_mod
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.locking import FileLock
 from claude_swap.poll_policy import (
@@ -102,6 +110,13 @@ NO_RESET_FALLBACK_S = 300.0
 # active user would look identical forever, so after this long the engine
 # falls back to normal unhealthy counting.
 IDLE_HOLD_MAX_S = 30 * 60.0
+
+# Triggers the cooldown floor applies to: the discretionary moves. `at-limit`
+# and `failover` must never be rate-limited -- there is nowhere to stay.
+# `return-home` IS discretionary and so is bounded here, which costs nothing
+# real: quota windows reset hours apart, so a five-minute floor cannot delay a
+# genuine return, and it does bound a pathological rule.
+_COOLDOWN_TRIGGERS = ("proactive", "consume-first", "return-home")
 
 # Anti-flap margin for the every-account-above-threshold escape, measured on
 # the axis that escape ranks by: a target must come back at least this much
@@ -314,6 +329,11 @@ class PollEvent(AutoSwitchEvent):
     # (e.g. "89%") hides which window binds — #115 was reported off that
     # ambiguity.
     windows: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Name of the rules.json rule governing this tick, if any. Additive: the
+    # threshold above is already the rule's own (rules overlay the settings
+    # before the poll), so without the name there is no way to tell a rule
+    # from a hand-edited setting.
+    rule: str | None = None
 
     def _fields(self) -> dict:
         fields = {
@@ -325,6 +345,8 @@ class PollEvent(AutoSwitchEvent):
             fields["fetchErrors"] = self.fetch_errors
         if self.windows:
             fields["windowsPct"] = self.windows
+        if self.rule:
+            fields["rule"] = self.rule
         return fields
 
     def _describe(self, num: str) -> str:
@@ -353,16 +375,18 @@ class PollEvent(AutoSwitchEvent):
             if n != str(num)
         )
         tail = f" | others: {others}" if others else ""
+        rule = f" [rule: {self.rule}]" if self.rule else ""
         return (
             f"Account-{num} ({self.active.get('email')}): {used} "
-            f"(switch at {pct_label(self.threshold)}%){tail}"
+            f"(switch at {pct_label(self.threshold)}%){rule}{tail}"
         )
 
 
 @dataclass(frozen=True)
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
-    trigger: str  # "proactive" | "at-limit" | "failover" | "consume-first"
+    # "proactive" | "at-limit" | "failover" | "consume-first" | "return-home"
+    trigger: str
     from_ref: dict | None
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
@@ -684,6 +708,90 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        # What ``set_poll_policy_inputs`` was last told. A rule can overlay the
+        # threshold per window, and the poll planner must key on the value the
+        # engine actually decides with, so crossing a rule boundary re-pins.
+        self._pinned_threshold = settings.threshold
+        # Seconds until the next rules.json window edge, recomputed each tick
+        # and consumed by ``_next_delay`` so a freeze window cannot sleep
+        # straight through 09:00.
+        self._rule_boundary_s: float | None = None
+
+    # -- rules --------------------------------------------------------------
+
+    def _effective(
+        self, now: float
+    ) -> tuple[AutoSwitchSettings, rules_mod.SwapRule | None]:
+        """This tick's settings and governing rule.
+
+        ``rules.json`` is re-read every tick rather than cached: it is a small
+        file, the read is once per ``interval_seconds``, and an editing session
+        should take effect without restarting ``cswap auto``.
+
+        Raises ``ConfigError`` on a malformed file — deliberately propagated to
+        ``_tick_inner``, which turns it into a BLOCKED tick. See
+        :mod:`claude_swap.rules` for why this fails closed.
+        """
+        rules = rules_mod.load_rules(
+            self.switcher.backup_dir,
+            lambda ref: self.switcher.resolve_account(ref)[0],
+        )
+        # Local wall clock: "9am" means 9am where the user is sitting, and a
+        # naive local datetime handles DST without a tz database. ONE clock read,
+        # converted once: the window a tick decides in and the boundary it sleeps
+        # to must be the same instant, and two reads can straddle an edge.
+        when = datetime.fromtimestamp(now)
+        self._rule_boundary_s = rules_mod.seconds_to_next_boundary(rules, when)
+        rule = rules_mod.active_rule(rules, when)
+        if rule is None:
+            return self.settings, None
+        return rule.apply(self.settings), rule
+
+    def _home_return_due(
+        self,
+        home: str | None,
+        current: str,
+        quarantined: set[str],
+        headroom: dict[str, float | None],
+        settings: AutoSwitchSettings,
+    ) -> bool:
+        """Should this tick move back to the rule's primary account?
+
+        Read only when the ACTIVE account is below the threshold — above it the
+        ordinary proactive path runs and the primary simply sorts first. So this
+        answers one question: the active account is fine, but is the primary
+        *better than the reason we left it*?
+
+        THE MARGIN IS THE EXISTING HYSTERESIS, and it is what makes an eager
+        return safe. We left the primary at or above ``threshold``, so requiring
+        it back under ``threshold - hysteresis_pct`` means a window rollover
+        (which lands it near zero) triggers a return on the next tick, while a
+        primary hovering a whisker under the threshold never yanks us back and
+        straight out again.
+
+        UNKNOWN USAGE NEVER QUALIFIES, like everywhere else in this engine. The
+        primary is normally the exhausted account here, and exhausted rows carry
+        a bounded ~10-minute poll plan to protect the 429 budget — so "switch
+        back immediately when it resets" means within one of those polls, not
+        within one tick. ``_collect_scheduled_usage`` spends its single
+        candidate slot on the primary when it is due, which is the most that
+        can be done without polling an at-limit account faster than the budget
+        allows.
+
+        A disabled or quarantined primary is not a target: ``cswap disable`` and
+        quarantine both outrank a rule, since one is a deliberate hold and the
+        other means the credential does not work.
+        """
+        if home is None or home == current or home in quarantined:
+            return False
+        if home not in self.switcher.switchable_account_numbers():
+            return False
+        home_headroom = headroom.get(home)
+        if home_headroom is None:
+            return False
+        return (
+            100.0 - home_headroom < settings.threshold - settings.hysteresis_pct
+        )
 
     # -- state file ---------------------------------------------------------
 
@@ -893,7 +1001,24 @@ class AutoSwitchEngine:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
-        settings = self.settings
+        self._rule_boundary_s = None
+        try:
+            settings, rule = self._effective(self.clock())
+        except ConfigError as e:
+            # FAIL CLOSED. A rule the engine cannot read may be the one
+            # restricting which accounts are allowed, so switching on the
+            # unrestricted settings could land exactly where the user forbade.
+            # Not transient — nothing clears this but an edit — and the long
+            # wait keeps a broken file from logging every interval.
+            self._blocked_wait_long = True
+            self._emit(ErrorEvent(message=str(e), transient=False))
+            return TickOutcome.BLOCKED
+        home = rule.primary if rule else None
+        if settings.threshold != self._pinned_threshold:
+            # Poll plans must be keyed on the threshold this tick decides with,
+            # or the planner escalates around the wrong band for the window.
+            self.switcher.set_poll_policy_inputs(settings.threshold, self._models)
+            self._pinned_threshold = settings.threshold
         state = self._read_state()
         if not self.dry_run:
             # Dry-run must not write anything, so recovered quarantines are
@@ -935,13 +1060,14 @@ class AutoSwitchEngine:
         }
 
         entries, usage, headroom = self._collect_scheduled_usage(
-            current, quarantined, threshold=settings.threshold
+            current, quarantined, threshold=settings.threshold, prefer=home
         )
         self._emit(
             PollEvent(
                 active=active_ref,
                 headroom=headroom,
                 threshold=settings.threshold,
+                rule=rule.name if rule else None,
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
@@ -959,6 +1085,21 @@ class AutoSwitchEngine:
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
+
+        if rule is not None and not rule.switch:
+            # A `"switch": false` window. Deliberately AFTER the poll: usage
+            # keeps flowing to `cswap list` and the dashboards, and the account
+            # that burns through the freeze is measured rather than guessed at
+            # when the window opens. NO_ACTION, not BLOCKED -- nothing is
+            # wrong, this is the configured outcome, and `--once` callers key
+            # exit codes off that distinction.
+            self._emit(
+                NoSwitchEvent(
+                    reason="rule-freeze",
+                    detail=f"rule '{rule.name}' holds switching in this window",
+                )
+            )
+            return TickOutcome.NO_ACTION
 
         if (
             self.switcher.account_kind_for(current) == "api_key"
@@ -978,7 +1119,15 @@ class AutoSwitchEngine:
             self._idle_hold_since = None
             utilization = 100.0 - active_headroom
             if utilization < settings.threshold:
-                if settings.strategy != "consume-first":
+                if self._home_return_due(
+                    home, current, quarantined, headroom, settings
+                ):
+                    # The rule names a primary, we are not on it, and it has
+                    # recovered past the hysteresis margin. This is the one
+                    # trigger that fires while the active account is healthy
+                    # for a reason other than perishable quota.
+                    trigger = "return-home"
+                elif settings.strategy != "consume-first":
                     self._emit(
                         NoSwitchEvent(
                             reason="below-threshold",
@@ -991,11 +1140,14 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
-                # consume-first: below the threshold we still proactively move to
-                # whichever account's weekly window resets soonest, to burn the
-                # most-perishable quota first. Candidate selection decides whether
-                # a sooner-resetting account with room actually exists.
-                trigger = "consume-first"
+                else:
+                    # consume-first: below the threshold we still proactively
+                    # move to whichever account's weekly window resets soonest,
+                    # to burn the most-perishable quota first. Candidate
+                    # selection decides whether a sooner-resetting account with
+                    # room actually exists. Must stay an `else` -- as a
+                    # fall-through it also overwrote `return-home` above.
+                    trigger = "consume-first"
             else:
                 trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
@@ -1046,7 +1198,9 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
+        if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(
+            state, settings.cooldown_seconds
+        ):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
 
@@ -1055,6 +1209,11 @@ class AutoSwitchEngine:
             num
             for num in self.switcher.switchable_account_numbers()
             if num != current and num not in quarantined
+            # A rule's pool restricts TARGETS only. It deliberately does not
+            # move you off an account you selected by hand -- same reading
+            # `_no_return_account` gives a manual switch, and the opposite
+            # would make a rule fight the user for the active slot.
+            and (rule is None or rule.allows(num))
         ]
         oauth_candidates = [
             n for n in candidates if self.switcher.account_kind_for(n) != "api_key"
@@ -1174,17 +1333,40 @@ class AutoSwitchEngine:
             return ranked
 
         decided_now = self.clock()
-        ordered, any_known, active_reset_ts = _rank(
-            trigger=trigger,
-            consume_first=consume_first,
-            oauth_candidates=oauth_candidates,
-            usage=usage,
-            headroom=headroom,
-            current=current,
-            active_headroom=active_headroom,
-            settings=settings,
-            now=decided_now,
-        )
+        if trigger == "return-home":
+            # There is exactly one right target and `_home_return_due` already
+            # proved it: the rule's primary, readable, recovered past the
+            # hysteresis margin, switchable and not quarantined. Ranking it
+            # against peers would only invite a *different* account to win a
+            # move whose entire premise is "go back to this one".
+            #
+            # This also puts `return-home` outside `_no_return_account`, which
+            # is the point and is safe for a reason the bar's own release is
+            # not: the bar exists because burn on the ACTIVE account can
+            # manufacture a reason to move back (see `_left_account_recovered`),
+            # and this trigger never compares against the active at all -- it
+            # reads the primary's own headroom against a fixed threshold, so
+            # the primary really has to have gained quota.
+            ordered, any_known, active_reset_ts = [home], True, None
+        else:
+            ordered, any_known, active_reset_ts = _rank(
+                trigger=trigger,
+                consume_first=consume_first,
+                oauth_candidates=oauth_candidates,
+                usage=usage,
+                headroom=headroom,
+                current=current,
+                active_headroom=active_headroom,
+                settings=settings,
+                now=decided_now,
+            )
+            if home is not None and home in ordered:
+                # "Main force": on an ordinary move the primary wins whenever
+                # it qualified at all, even if a peer has more headroom. Done
+                # here rather than inside `_rank_candidates` so every gate that
+                # decides *whether* an account is viable stays in one place and
+                # this only reorders survivors.
+                ordered = [home] + [num for num in ordered if num != home]
 
         if trigger == "consume-first" and ordered:
             # Two-phase commit: the provisional pick may have ridden a
@@ -1335,7 +1517,9 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(
+                    num, email, trigger, left_snapshot, settings.cooldown_seconds
+                )
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
@@ -1366,7 +1550,9 @@ class AutoSwitchEngine:
                 continue
             if status == "skip-live-session":
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            return self._perform(
+                num, email, trigger, left_snapshot, settings.cooldown_seconds
+            )
 
         if systemic or transient_failure:
             self._emit(
@@ -1958,6 +2144,7 @@ class AutoSwitchEngine:
         quarantined: set[str] = frozenset(),
         *,
         threshold: float | None = None,
+        prefer: str | None = None,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with an O(1) baseline.
 
@@ -2039,7 +2226,18 @@ class AutoSwitchEngine:
         ):
             plan.add(current)
         if self._idle_hold_since is None:
-            pick = due_candidate(candidates, pre, now)
+            # `prefer` (a rule's primary we are away from) gets first refusal on
+            # the single candidate slot -- it is the account whose recovery
+            # decides whether this tick switches, so spending the slot on it
+            # beats spending it on whichever row is stalest. It changes WHICH
+            # account the one fetch is spent on, never HOW MANY: `due_candidate`
+            # still enforces due-ness and backoff, so an at-limit primary is
+            # polled at its own bounded cadence rather than every tick.
+            pick = None
+            if prefer is not None and prefer in candidates:
+                pick = due_candidate([prefer], pre, now)
+            if pick is None:
+                pick = due_candidate(candidates, pre, now)
             if pick is not None:
                 plan.add(pick)
         entries = self.switcher.usage_entries_by_account(
@@ -2102,6 +2300,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        cooldown_seconds: float,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -2124,7 +2323,9 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
+            if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(
+                state, cooldown_seconds
+            ):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
@@ -2173,11 +2374,17 @@ class AutoSwitchEngine:
 
     # -- helpers --------------------------------------------------------------
 
-    def _in_cooldown(self, state: dict) -> bool:
+    def _in_cooldown(self, state: dict, cooldown_seconds: float) -> bool:
+        """Is the last switch still inside the cooldown floor?
+
+        The floor is passed in rather than read off ``self.settings``: a rule
+        can overlay ``cooldownSeconds`` per window, and the pre-switch recheck
+        in ``_perform`` must use the same value the tick decided with.
+        """
         last = state.get("lastSwitchAt")
         if not isinstance(last, (int, float)):
             return False
-        return (self.clock() - last) < self.settings.cooldown_seconds
+        return (self.clock() - last) < cooldown_seconds
 
     def _check_model_names(
         self, quarantined: set[str], usage: dict[str, dict | str | None]
@@ -2284,6 +2491,10 @@ class AutoSwitchEngine:
         self.switcher.set_poll_policy_inputs(threshold, self._models)
 
     def _next_delay(self, outcome: TickOutcome) -> float:
+        """Seconds to sleep after ``outcome``, never past a rule boundary."""
+        return self._respect_rule_boundary(self._outcome_delay(outcome))
+
+    def _outcome_delay(self, outcome: TickOutcome) -> float:
         interval = self.settings.interval_seconds
         if outcome is TickOutcome.BLOCKED:
             if self._sleep_until_ts is not None:
@@ -2302,6 +2513,27 @@ class AutoSwitchEngine:
             return max(interval, NO_RESET_FALLBACK_S)
         # ±10% jitter so multiple machines don't synchronize their API hits.
         return self._respect_poll_plan(interval * (0.9 + 0.2 * random.random()))
+
+    def _respect_rule_boundary(self, delay: float) -> float:
+        """Shorten a sleep that would run past the next rules.json window edge.
+
+        A freeze window or an exhausted fleet otherwise sleeps for
+        `NO_RESET_FALLBACK_S` or `MAX_SLEEP_S`, waking well after 09:00 and
+        making a scheduled rule take effect late by minutes.
+
+        CLAMPS THE DEADLINE, NOT THE RESULT, for the same reason
+        `_respect_poll_plan` does: `max(min(delay, boundary), interval)` raises a
+        delay that was already below the interval, flattening the jitter that
+        keeps several machines from synchronizing their API hits. Bounding the
+        boundary by the interval instead keeps this a pure shortening at every
+        configured interval. A rule therefore takes effect within one interval
+        of its edge, not exactly on it -- which is all the engine's own cadence
+        can promise anyway.
+        """
+        boundary = self._rule_boundary_s
+        if boundary is None:
+            return delay
+        return min(delay, max(boundary, self.settings.interval_seconds))
 
     def _respect_poll_plan(self, delay: float) -> float:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
